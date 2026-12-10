@@ -1,0 +1,631 @@
+# =============================================================================
+# SmartLamp Pro — 物模型与核心契约定义 (Single Source of Truth)
+# -----------------------------------------------------------------------------
+# 用途：作为模拟器 (simulator/)、本地云端 (iot-cloud/)、Flutter APP (app/)
+#      以及契约/混沌/E2E/AI 自动化测试 (tests/) 共同遵守的权威契约。
+# 约定：所有错误码、属性名、服务名、事件名与状态枚举均以本文件为准。
+# =============================================================================
+
+meta:
+  model_id: smartlamp_pro_v1
+  product_name: SmartLamp Pro
+  schema_version: "1.0.0"
+  description: "智能桌搭氛围台灯 + 环境传感器，支持 BLE / MQTT 双通道、设备影子、物理按键、过温保护与断点续传 OTA。"
+
+# -----------------------------------------------------------------------------
+# 1. 属性定义 (Properties)
+#    access: rw (可读写，进设备影子) | r (只读，由设备上报)
+# -----------------------------------------------------------------------------
+properties:
+  # --- A. 灯光控制属性 (rw, 同步至设备影子) ---
+  power:
+    category: lighting_control
+    type: bool
+    access: rw
+    shadow_synced: true
+    default: false
+    description: "台灯总开关。关灯唯一入口为 power=false，重新开灯恢复记忆亮度。"
+
+  light_mode:
+    category: lighting_control
+    type: enum
+    access: rw
+    shadow_synced: true
+    values: [cct, rgb, scene]
+    default: cct
+    description: "当前灯光工作模式：cct(色温白光) / rgb(彩光) / scene(预设情景)。"
+
+  brightness:
+    category: lighting_control
+    type: int
+    access: rw
+    shadow_synced: true
+    min: 1
+    max: 100
+    unit: "%"
+    default: 50
+    description: "灯光亮度（1~100%）。不设 0 以杜绝 power=true 且 brightness=0 的状态割裂；手动修改时自动关闭 auto_dimming。"
+
+  color_temp:
+    category: lighting_control
+    type: int
+    access: rw
+    shadow_synced: true
+    min: 2700
+    max: 6500
+    unit: "K"
+    default: 4000
+    description: "白光色温（2700K 暖黄 ~ 6500K 冷白）。写入时自动将 light_mode 切至 cct，但不自动开灯。"
+
+  rgb:
+    category: lighting_control
+    type: object
+    access: rw
+    shadow_synced: true
+    fields:
+      r: { type: int, min: 0, max: 255 }
+      g: { type: int, min: 0, max: 255 }
+      b: { type: int, min: 0, max: 255 }
+    default: { r: 255, g: 255, b: 255 }
+    description: "彩光 RGB 三通道值。写入时自动将 light_mode 切至 rgb，但不自动开灯。"
+
+  scene:
+    category: lighting_control
+    type: enum
+    access: rw
+    shadow_synced: true
+    values: [reading, relax, night, gaming]
+    default: reading
+    description: "预设情景模式。写入时自动将 light_mode 切至 scene，但不自动开灯。"
+
+  countdown_sec:
+    category: lighting_control
+    type: int
+    access: rw
+    shadow_synced: true
+    min: 0
+    max: 86400
+    unit: "s"
+    default: 0
+    description: "倒计时关灯剩余秒数（0 表示关闭倒计时，最大 24 小时）。开启后每秒递减，归零自动执行 power=false 并上报 countdown_finished。"
+
+  auto_dimming:
+    category: lighting_control
+    type: bool
+    access: rw
+    shadow_synced: true
+    default: false
+    description: "自适应环境光调光开关。开启后根据 ambient_lux 动态调整 brightness；用户手动下发 brightness 时自动切回 false。"
+
+  # --- B. 物理与环境遥测属性 (r, 高频遥测) ---
+  ambient_lux:
+    category: telemetry
+    type: float
+    access: r
+    shadow_synced: false
+    telemetry: true
+    min: 0.0
+    max: 10000.0
+    unit: "lux"
+    default: 300.0
+    description: "环境光照度传感读数。"
+
+  lamp_temp_c:
+    category: telemetry
+    type: float
+    access: r
+    shadow_synced: false
+    telemetry: true
+    min: -10.0
+    max: 120.0
+    unit: "°C"
+    default: 26.0
+    description: "灯体实时温度。受亮度、持续点亮时长与散热物理模型驱动，触发过温分级保护。"
+
+  power_w:
+    category: telemetry
+    type: float
+    access: r
+    shadow_synced: false
+    telemetry: true
+    min: 0.0
+    max: 25.0
+    unit: "W"
+    default: 0.0
+    description: "台灯瞬时功耗（关灯待机约 0.3W，满亮最高约 18W）。"
+
+  energy_kwh:
+    category: telemetry
+    type: float
+    access: r
+    shadow_synced: true
+    telemetry: true
+    min: 0.0
+    max: 999999.0
+    unit: "kWh"
+    default: 0.0
+    description: "累计耗电量，由瞬时功率随时间积分累加。"
+
+  # --- C. 系统与连接状态属性 (r, 设备状态机与通道真相) ---
+  fw_version:
+    category: system_status
+    type: string
+    access: r
+    shadow_synced: true
+    pattern: "^\\d+\\.\\d+\\.\\d+$"
+    default: "1.0.0"
+    description: "当前运行固件版本号（SemVer）。"
+
+  device_state:
+    category: system_status
+    type: enum
+    access: r
+    shadow_synced: true
+    values:
+      - UNPROVISIONED
+      - PROVISIONING
+      - ONLINE
+      - OFFLINE_RECONNECTING
+      - OVERHEAT_PROTECTED
+      - OTA_UPDATING
+      - OTA_ROLLBACK
+      - REBOOTING
+    default: UNPROVISIONED
+    description: "设备主生命周期状态（互斥），详定义见 specs/state_machine.md。"
+
+  overheat_level:
+    category: system_status
+    type: enum
+    access: r
+    shadow_synced: true
+    values: [normal, warning, protected, critical]
+    default: normal
+    description: "过温保护细分档位：normal(<58°C) / warning(>=58°C) / protected(>=65°C限亮30%) / critical(>=78°C强关灯锁机)。"
+
+  ble_connected:
+    category: system_status
+    type: bool
+    access: r
+    shadow_synced: false
+    default: false
+    description: "正交连接态：当前 BLE GATT 是否处于连接中。"
+
+  mqtt_connected:
+    category: system_status
+    type: bool
+    access: r
+    shadow_synced: false
+    default: false
+    description: "正交连接态：当前 MQTT 云端长连接是否在线。"
+
+  ota_progress:
+    category: system_status
+    type: int
+    access: r
+    shadow_synced: true
+    min: 0
+    max: 100
+    unit: "%"
+    default: 0
+    description: "当前 OTA 升级传输/写入进度（非升级态为 0）。"
+
+  wifi_rssi:
+    category: system_status
+    type: int
+    access: r
+    shadow_synced: true
+    nullable: true
+    min: -100
+    max: 0
+    unit: "dBm"
+    default: null
+    description: "Wi-Fi 信号强度（未联网或未配网时为 null）。"
+
+# -----------------------------------------------------------------------------
+# 2. 服务定义 (Services — 带入参/出参与副作用的动作型指令)
+# -----------------------------------------------------------------------------
+services:
+  provision_wifi:
+    description: "通过 BLE 下发 Wi-Fi 凭证与云端绑定令牌，触发设备联网配网。"
+    allowed_channels: [ble]
+    allowed_states: [UNPROVISIONED]
+    input:
+      ssid: { type: string, min_len: 1, max_len: 32, required: true }
+      password: { type: string, min_len: 0, max_len: 64, required: true }
+      bind_token: { type: string, min_len: 8, max_len: 128, required: true }
+      broker_host: { type: string, min_len: 1, max_len: 128, required: false }
+    output:
+      accepted: { type: bool }
+      error_code: { type: int }
+      ip: { type: string, nullable: true }
+
+  start_ota:
+    description: "发起固件 OTA 升级任务（支持 BLE 分片或 MQTT/HTTP 拉取，支持断点续传）。"
+    allowed_channels: [ble, mqtt]
+    allowed_states: [ONLINE, OFFLINE_RECONNECTING]
+    input:
+      target_version: { type: string, pattern: "^\\d+\\.\\d+\\.\\d+$", required: true }
+      channel: { type: enum, values: [ble, http], required: true }
+      firmware_url: { type: string, required: false }
+      sha256: { type: string, min_len: 64, max_len: 64, required: true }
+      size_bytes: { type: int, min: 1, max: 4194304, required: true }
+    output:
+      accepted: { type: bool }
+      error_code: { type: int }
+      resume_offset: { type: int, min: 0 }
+
+  reboot:
+    description: "软重启设备，保留配网凭证与持久化灯光参数。"
+    allowed_channels: [ble, mqtt]
+    allowed_states: [UNPROVISIONED, ONLINE, OFFLINE_RECONNECTING, OVERHEAT_PROTECTED]
+    input: {}
+    output:
+      accepted: { type: bool }
+      error_code: { type: int }
+
+  factory_reset:
+    description: "恢复出厂设置：清除 Wi-Fi 凭证、绑定信息与自定义参数，退回 UNPROVISIONED。"
+    allowed_channels: [ble, mqtt, physical]
+    allowed_states: [UNPROVISIONED, ONLINE, OFFLINE_RECONNECTING, OVERHEAT_PROTECTED]
+    input:
+      confirm: { type: bool, required: true }
+    output:
+      accepted: { type: bool }
+      error_code: { type: int }
+
+  identify:
+    description: "让台灯执行呼吸闪烁，帮助用户在多设备场景下肉眼定位实体/模拟台灯。"
+    allowed_channels: [ble, mqtt]
+    allowed_states: [UNPROVISIONED, ONLINE, OFFLINE_RECONNECTING]
+    input:
+      duration_sec: { type: int, min: 1, max: 15, default: 3, required: false }
+    output:
+      accepted: { type: bool }
+      error_code: { type: int }
+
+# -----------------------------------------------------------------------------
+# 3. 分级事件定义 (Events — 设备主动上报的瞬时事实，分 info / warn / error / critical 四级)
+# -----------------------------------------------------------------------------
+events:
+  # --- info 级事件（正常业务流转与审计追踪） ---
+  physical_button_event:
+    level: info
+    description: "台灯实体/模拟物理按键被触发，用于与 APP/云端指令溯源区分。"
+    payload:
+      action: { type: enum, values: [single_click, double_click, long_press_5s] }
+      resulting_power: { type: bool }
+
+  countdown_finished:
+    level: info
+    description: "倒计时归零，台灯已自动关闭。"
+    payload:
+      previous_brightness: { type: int }
+
+  auto_dimming_adjusted:
+    level: info
+    description: "开启 auto_dimming 后，环境光变化触发亮度自动调节。"
+    payload:
+      ambient_lux: { type: float }
+      from_brightness: { type: int }
+      to_brightness: { type: int }
+
+  overheat_recovered:
+    level: info
+    description: "灯体温度回落至安全区（<= 55°C），解除过温保护并恢复控制权限。"
+    payload:
+      temp_c: { type: float }
+      previous_level: { type: enum, values: [warning, protected, critical] }
+      restored_state: { type: string }
+
+  channel_changed:
+    level: info
+    description: "BLE 或 MQTT 通信通道发生连接/断开变更。"
+    payload:
+      channel: { type: enum, values: [ble, mqtt] }
+      connected: { type: bool }
+      reason: { type: string }
+
+  provisioning_succeeded:
+    level: info
+    description: "Wi-Fi 与云端配网绑定成功，进入 ONLINE 状态。"
+    payload:
+      ssid: { type: string }
+      ip: { type: string }
+      wifi_rssi: { type: int }
+
+  ota_succeeded:
+    level: info
+    description: "新固件校验通过并重启自检成功。"
+    payload:
+      from_version: { type: string }
+      to_version: { type: string }
+      duration_sec: { type: float }
+
+  # --- warn 级事件（非阻断风险提示） ---
+  overheat_warning:
+    level: warn
+    description: "灯体温度达到预警线（>= 58°C），暂不限亮，提示关注散热。"
+    payload:
+      temp_c: { type: float }
+      current_brightness: { type: int }
+
+  wifi_signal_weak:
+    level: warn
+    description: "Wi-Fi 信号强度低于 -80 dBm，可能导致控制延迟或掉线。"
+    payload:
+      wifi_rssi: { type: int }
+
+  ota_interrupted:
+    level: warn
+    description: "OTA 传输中途链路断开，设备保留已收分片，进入 60s 断点续传等待窗口。"
+    payload:
+      target_version: { type: string }
+      received_offset: { type: int }
+      progress: { type: int }
+      resume_timeout_sec: { type: int }
+
+  # --- error 级事件（业务失败或受限保护） ---
+  overheat_protected:
+    level: error
+    description: "灯体温度达到保护线（>= 65°C），进入 OVERHEAT_PROTECTED，亮度被硬件强制锁顶至 30%。"
+    payload:
+      temp_c: { type: float }
+      previous_brightness: { type: int }
+      capped_brightness: { type: int }
+      error_code: { type: int }
+
+  provisioning_failed:
+    level: error
+    description: "BLE 配网失败，已退回 UNPROVISIONED 状态。"
+    payload:
+      ssid: { type: string }
+      error_code: { type: int }
+      reason: { type: string }
+
+  ota_failed_rolled_back:
+    level: error
+    description: "OTA 升级因校验失败/写入失败/续传超时触发安全回滚，已切回原版本。"
+    payload:
+      from_version: { type: string }
+      target_version: { type: string }
+      error_code: { type: int }
+      reason: { type: string }
+
+  sensor_fault:
+    level: error
+    description: "环境光或温度传感器读数异常/超量程。"
+    payload:
+      sensor: { type: enum, values: [ambient_lux, lamp_temp_c] }
+      raw_value: { type: float, nullable: true }
+      error_code: { type: int }
+
+  # --- critical 级事件（最高危硬件安全急停） ---
+  overheat_critical_shutdown:
+    level: critical
+    description: "灯体温度达到危急线（>= 78°C），强制断灯 power=false 并拒绝一切开机指令，直至降温至 <= 55°C。"
+    payload:
+      temp_c: { type: float }
+      action_taken: { type: string }
+      error_code: { type: int }
+
+# -----------------------------------------------------------------------------
+# 4. 统一错误码字典 (Error Codes — 全链路共用，BLE / MQTT / HTTP / APP / 测试一致)
+# -----------------------------------------------------------------------------
+error_codes:
+  0:
+    name: OK
+    category: success
+    retryable: false
+    description: "执行成功。"
+
+  # 1000 段：配网与鉴权
+  1001:
+    name: ERR_NOT_PROVISIONED
+    category: provisioning
+    retryable: false
+    description: "设备未配网，禁止执行 MQTT/云端相关控制或服务。"
+  1002:
+    name: ERR_ALREADY_PROVISIONED
+    category: provisioning
+    retryable: false
+    description: "设备已处于配网绑定状态，如需重新配网请先执行 factory_reset。"
+  1003:
+    name: ERR_WIFI_AUTH_FAILED
+    category: provisioning
+    retryable: true
+    description: "Wi-Fi 密码错误或认证失败。"
+  1004:
+    name: ERR_WIFI_CONNECT_TIMEOUT
+    category: provisioning
+    retryable: true
+    description: "连接 Wi-Fi 或 MQTT Broker 超时。"
+  1005:
+    name: ERR_BIND_TOKEN_INVALID
+    category: provisioning
+    retryable: false
+    description: "云端配网绑定令牌无效或已过期。"
+  1006:
+    name: ERR_PROVISIONING_IN_PROGRESS
+    category: provisioning
+    retryable: true
+    description: "设备正在配网中，拒绝重复配网请求。"
+
+  # 2000 段：状态机与并发冲突
+  2001:
+    name: ERR_DEVICE_BUSY_OTA
+    category: state_conflict
+    retryable: true
+    description: "设备正在 OTA 升级中，锁定并拒绝所有普通控制与物理短按操作。"
+  2002:
+    name: ERR_DEVICE_REBOOTING
+    category: state_conflict
+    retryable: true
+    description: "设备正在重启中，暂不接受指令。"
+  2003:
+    name: ERR_INVALID_STATE_TRANSITION
+    category: state_conflict
+    retryable: false
+    description: "当前生命周期状态不允许执行该操作或状态迁移。"
+  2004:
+    name: ERR_CHANNEL_NOT_ALLOWED
+    category: state_conflict
+    retryable: false
+    description: "当前通道（BLE/MQTT）不允许调用该服务或控制指令。"
+
+  # 3000 段：安全与硬件保护
+  3001:
+    name: ERR_OVERHEAT_PROTECTED
+    category: hardware_safety
+    retryable: true
+    description: "设备处于过温保护态（>=65°C），亮度上限锁定 30%，拒绝高于 30% 的调亮请求。"
+  3002:
+    name: ERR_OVERHEAT_CRITICAL
+    category: hardware_safety
+    retryable: true
+    description: "设备处于严重过温急停态（>=78°C），强制关灯并拒绝开机，直至降温至 <=55°C。"
+  3003:
+    name: ERR_SENSOR_MALFUNCTION
+    category: hardware_safety
+    retryable: false
+    description: "硬件传感器异常，依赖该传感器的功能（如 auto_dimming）已降级停用。"
+
+  # 4000 段：协议与参数校验
+  4001:
+    name: ERR_INVALID_PARAM
+    category: validation
+    retryable: false
+    description: "参数类型错误或缺失必填字段。"
+  4002:
+    name: ERR_PARAM_OUT_OF_RANGE
+    category: validation
+    retryable: false
+    description: "参数值超出物模型允许范围（如 brightness=0 或 101）。"
+  4003:
+    name: ERR_READ_ONLY_PROPERTY
+    category: validation
+    retryable: false
+    description: "尝试写入只读属性（如 lamp_temp_c、fw_version）。"
+  4004:
+    name: ERR_UNKNOWN_PROPERTY
+    category: validation
+    retryable: false
+    description: "未知的属性字段名。"
+  4005:
+    name: ERR_UNKNOWN_SERVICE
+    category: validation
+    retryable: false
+    description: "未知的服务名称。"
+
+  # 5000 段：OTA 升级专属
+  5001:
+    name: ERR_OTA_PRECHECK_FAILED
+    category: ota
+    retryable: false
+    description: "OTA 预检未通过（版本号不合法、固件体积超限或当前状态不支持）。"
+  5002:
+    name: ERR_OTA_SHA256_MISMATCH
+    category: ota
+    retryable: true
+    description: "固件包 SHA-256 哈希校验失败，已触发回滚。"
+  5003:
+    name: ERR_OTA_RESUME_TIMEOUT
+    category: ota
+    retryable: true
+    description: "OTA 断点续传等待超时（>60s），已中止升级并回滚原版本。"
+  5004:
+    name: ERR_OTA_FLASH_WRITE_FAILED
+    category: ota
+    retryable: true
+    description: "模拟 Flash 分区写入失败，已触发安全回滚。"
+  5005:
+    name: ERR_OTA_ROLLBACK_TRIGGERED
+    category: ota
+    retryable: false
+    description: "新固件启动自检失败，已自动回退到上一稳定版本。"
+
+# -----------------------------------------------------------------------------
+# 5. 业务行为边界与硬件保护策略 (Behavior Rules)
+# -----------------------------------------------------------------------------
+behavior_rules:
+  control_when_powered_off:
+    policy: update_param_only
+    description: "power=false 时收到 brightness/color_temp/rgb/scene 写入，仅更新持久化参数，不自动开灯。"
+
+  mode_auto_switch:
+    color_temp: cct
+    rgb: rgb
+    scene: scene
+    description: "写入色温/RGB/情景参数时自动切换 light_mode 至对应模式，不改变 power。"
+
+  manual_brightness_overrides_auto_dimming:
+    enabled: true
+    description: "当 auto_dimming=true 时，用户手动写入 brightness 会自动将 auto_dimming 置为 false 并应用新亮度。"
+
+  unprovisioned_ble_local_control:
+    allowed: true
+    mqtt_allowed: false
+    mqtt_reject_error_code: 1001
+    description: "UNPROVISIONED 状态允许 BLE 本地直连试灯，但严禁建立 MQTT 连接或接受任何 MQTT 控制指令。"
+
+  ota_control_lock:
+    policy: reject_all_controls
+    reject_error_code: 2001
+    ignore_physical_short_press: true
+    resume_timeout_sec: 60
+    description: "OTA_UPDATING 期间拒绝一切普通控灯与物理短按；链路中断保持状态 60s 等待断点续传，超时转 OTA_ROLLBACK。"
+
+  overheat_hysteresis:
+    warning_temp_c: 58.0
+    protect_temp_c: 65.0
+    critical_temp_c: 78.0
+    recover_temp_c: 55.0
+    protected_max_brightness: 30
+    high_brightness_policy: reject
+    high_brightness_reject_error_code: 3001
+    critical_power_on_reject_error_code: 3002
+    allow_safe_operations: [power_off, lower_brightness_within_cap]
+    description: "滞回温度保护：>=58°C预警，>=65°C限亮30%并拒绝>30%调亮，>=78°C强关灯锁开机，<=55°C统一解除。"
+
+# -----------------------------------------------------------------------------
+# 6. 生命周期有限状态机骨架 (Machine-Readable FSM — 与 specs/state_machine.md 严格一致)
+# -----------------------------------------------------------------------------
+lifecycle_fsm:
+  initial_state: UNPROVISIONED
+  states:
+    - UNPROVISIONED
+    - PROVISIONING
+    - ONLINE
+    - OFFLINE_RECONNECTING
+    - OVERHEAT_PROTECTED
+    - OTA_UPDATING
+    - OTA_ROLLBACK
+    - REBOOTING
+  transitions:
+    - { from: UNPROVISIONED, to: PROVISIONING, trigger: provision_wifi }
+    - { from: UNPROVISIONED, to: OVERHEAT_PROTECTED, trigger: temp_ge_65 }
+    - { from: UNPROVISIONED, to: REBOOTING, trigger: reboot }
+    - { from: PROVISIONING, to: ONLINE, trigger: provision_success }
+    - { from: PROVISIONING, to: UNPROVISIONED, trigger: provision_failed }
+    - { from: ONLINE, to: OFFLINE_RECONNECTING, trigger: mqtt_disconnected }
+    - { from: ONLINE, to: OVERHEAT_PROTECTED, trigger: temp_ge_65 }
+    - { from: ONLINE, to: OTA_UPDATING, trigger: start_ota_accepted }
+    - { from: ONLINE, to: REBOOTING, trigger: reboot }
+    - { from: ONLINE, to: UNPROVISIONED, trigger: factory_reset }
+    - { from: OFFLINE_RECONNECTING, to: ONLINE, trigger: mqtt_reconnected }
+    - { from: OFFLINE_RECONNECTING, to: OVERHEAT_PROTECTED, trigger: temp_ge_65 }
+    - { from: OFFLINE_RECONNECTING, to: OTA_UPDATING, trigger: start_ota_accepted }
+    - { from: OFFLINE_RECONNECTING, to: REBOOTING, trigger: reboot }
+    - { from: OFFLINE_RECONNECTING, to: UNPROVISIONED, trigger: factory_reset }
+    - { from: OVERHEAT_PROTECTED, to: UNPROVISIONED, trigger: temp_le_55_unprovisioned }
+    - { from: OVERHEAT_PROTECTED, to: ONLINE, trigger: temp_le_55_online }
+    - { from: OVERHEAT_PROTECTED, to: OFFLINE_RECONNECTING, trigger: temp_le_55_offline }
+    - { from: OVERHEAT_PROTECTED, to: REBOOTING, trigger: reboot }
+    - { from: OVERHEAT_PROTECTED, to: UNPROVISIONED, trigger: factory_reset }
+    - { from: OTA_UPDATING, to: REBOOTING, trigger: ota_verify_ok }
+    - { from: OTA_UPDATING, to: OTA_ROLLBACK, trigger: ota_failed_or_timeout }
+    - { from: OTA_ROLLBACK, to: ONLINE, trigger: rollback_done_online }
+    - { from: OTA_ROLLBACK, to: OFFLINE_RECONNECTING, trigger: rollback_done_offline }
+    - { from: REBOOTING, to: UNPROVISIONED, trigger: boot_unprovisioned }
+    - { from: REBOOTING, to: ONLINE, trigger: boot_online }
+    - { from: REBOOTING, to: OFFLINE_RECONNECTING, trigger: boot_offline }
+    - { from: REBOOTING, to: OTA_ROLLBACK, trigger: boot_ota_self_check_failed }
