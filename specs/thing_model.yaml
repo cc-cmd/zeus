@@ -515,6 +515,26 @@ error_codes:
     category: validation
     retryable: false
     description: "未知的服务名称。"
+  4006:
+    name: ERR_FRAME_CRC_MISMATCH
+    category: validation
+    retryable: true
+    description: "BLE 二进制帧 CRC-16 校验失败，帧已丢弃。"
+  4007:
+    name: ERR_UNSUPPORTED_VERSION
+    category: validation
+    retryable: false
+    description: "BLE 二进制协议版本号不受支持。"
+  4008:
+    name: ERR_UNKNOWN_CMD
+    category: validation
+    retryable: false
+    description: "BLE 帧包含未知的 CmdID。"
+  4009:
+    name: ERR_FRAME_TOO_LARGE
+    category: validation
+    retryable: false
+    description: "BLE 帧载荷长度超过协议允许上限（MAX_PAYLOAD_LEN=2048）。"
 
   # 5000 段：OTA 升级专属
   5001:

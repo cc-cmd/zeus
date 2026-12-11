@@ -6,10 +6,10 @@
 
 ## 当前坐标
 
-- **当前所处阶段**：已完成 Day 00（BLE 体感）与 **Phase 0 — Day 01（物模型与设备状态机契约）**，准备进入 **Day 02**
-- **下一次建议开始**：**Day 02：设计 `SmartLamp Pro` 的 BLE GATT 通信协议规范**
+- **当前所处阶段**：已完成 Day 00（BLE 体感）、Day 01（物模型与状态机）与 **Phase 0 — Day 02（BLE GATT 通信协议规范）**，准备进入 **Day 03**
+- **下一次建议开始**：**Day 03：本地 EMQX MQTT 体感实验 + 设计 MQTT 与设备影子（Device Shadow）协议规范**
 - **下次新开会话直接复制**：
-  > `请先读 AGENTS.md 和 docs/PROGRESS.md，按 docs/ROADMAP.md 带我开始 Day 02：一起设计 SmartLamp Pro 的 BLE GATT 通信协议规范。`
+  > `请先读 AGENTS.md 和 docs/PROGRESS.md，按 docs/ROADMAP.md 带我开始 Day 03：先做本地 EMQX MQTT 体感实验，再一起设计 MQTT 与设备影子协议规范。`
 
 ---
 
@@ -20,7 +20,7 @@
 
 ### Phase 0：协议契约设计（B 计划）
 - [x] **Day 01**：物模型（`specs/thing_model.yaml`）与设备状态机（`specs/state_machine.md`）
-- [ ] **Day 02**：BLE GATT 通信协议规范（`specs/ble_protocol.md`）
+- [x] **Day 02**：BLE GATT 通信协议规范（`specs/ble_protocol.md`）
 - [ ] **Day 03**：本地 EMQX MQTT 体感实验 + MQTT 与设备影子协议规范（`specs/mqtt_protocol.md`）
 
 ### Phase 1：数字孪生设备模拟器 + 本地 IoT 底座
@@ -74,3 +74,15 @@
      - `brightness` 定 `1~100` 杜绝 `power=true & brightness=0` 状态割裂；关灯态调参仅更新参数不自动开灯；手动调亮度自动关闭 `auto_dimming`。
      - 过温采用滞回区间（`58°C` 预警 / `65°C` 限亮 30% / `78°C` 强关灯锁机 / `55°C` 恢复）防临界抖动；且发现并补齐了“未配网 BLE 试灯烤机过温”的 `UNPROVISIONED <-> OVERHEAT_PROTECTED` 安全兜底迁移。
      - 明确三大破坏场景裁决：OTA 期间严格锁控返 `2001` 且断连保留 60s 续传窗口；过温保护拒高亮返 `3001`、危急拒开灯返 `3002`、安全方向放行；未配网态严禁 MQTT（`1001`）但允许 BLE 本地试灯。
+
+### 2026-12-11 · Day 02（Phase 0：BLE GATT 二进制通信协议规范）
+- **产出**：
+  - `specs/ble_protocol.md`：1 Service (`ZEUSLMP`) + 4 Characteristic（`CMD_TX` / `RESP_NOTIFY` / `TELEMETRY_NOTIFY` / `OTA_DATA_TX`，全配 `0x2901` 可读描述）、10 字节帧骨架（`Magic 0xAA55 + Ver + Flags + CmdID + Seq 1B + Len 2B + CRC16-CCITT-FALSE`）、**小端（Little-Endian）**字节序、TLV 编码映射全部 19 属性 / 5 服务 / 15 事件、流式缓冲重组、两阶段异步 BLE 配网与滑动窗口 Offset 断点续传 OTA 时序。
+  - `specs/thing_model.yaml`：补充 4 个 BLE 帧层错误码（`4006 CRC失败` / `4007 版本不支持` / `4008 未知CmdID` / `4009 帧超长`），全链路统一错误码扩至 28 个。
+  - `specs/validate_specs.py`：新增 Day 02 SSOT 覆盖校验、CRC-16 标准向量自检、3 条真实小端 Hex 报文逐字节校验，以及 3 大链路破坏实验自动化验证。
+- **验证通过**：运行 `uv run specs/validate_specs.py`，Day 01 + Day 02 全部校验与破坏实验（噪音+半包+粘包三连击、亮度 1 bit 篡改 CRC 雪崩拦截、滑块 `seq=5` 晚于 `seq=6` 乱序丢弃 + `255->0` 回绕）全部 `[PASS]`。
+- **核心认知收获**：
+  1. **工业级帧头 7 要素**：理解 `Magic` 帧同步、`Ver` 演进、`Flags` 位掩码、`CmdID` 业务路由、`Seq(1B)` 请求配对/防乱序/幂等、`Len` 切帧与 `CRC16` 防比特翻转的核心职责。
+  2. **字节序行业格局**：Bluetooth SIG 标准、小米米家与 ESP32/ARM 原生均为**小端（Little-Endian）**；涂鸦等部分私有应用层偏大端；全链路统一契约即可杜绝联调“高低位读反”经典坑。
+  3. **`Write` vs `Write Without Response` 与分包策略**：低频关键指令走 `Write` + `NEED_ACK=1`，高频滑块与 OTA 分片走 `Write Without Response`；普通通道靠流式缓冲区解决默认 `MTU=23`（20B 有效）下的半包/粘包，大文件 OTA 靠显式 `offset` + 滑动窗口 ACK + A/B 分区 + SHA-256 实现高速传输、60s 断点续传与零变砖回滚。
+  4. **BLE 两阶段异步配网**：通过 `bind_token` 完成云端认主绑定；先秒回受理 ACK，再通过 Notify 异步推送结果与精准错误码（`1003/1004/1005`），避免蓝牙干等超时。

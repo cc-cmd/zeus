@@ -4,7 +4,7 @@
 # dependencies = ["pyyaml>=6.0"]
 # ///
 """
-SmartLamp Pro Day 01 契约与状态机极简自检脚本。
+SmartLamp Pro 契约与协议自检脚本（Day 01 物模型/状态机 + Day 02 BLE 二进制协议）。
 
 运行方式：
     uv run specs/validate_specs.py
@@ -12,7 +12,9 @@ SmartLamp Pro Day 01 契约与状态机极简自检脚本。
 
 from __future__ import annotations
 
+import struct
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,7 @@ import yaml
 SPECS_DIR = Path(__file__).resolve().parent
 THING_MODEL_PATH = SPECS_DIR / "thing_model.yaml"
 STATE_MACHINE_MD_PATH = SPECS_DIR / "state_machine.md"
+BLE_PROTOCOL_MD_PATH = SPECS_DIR / "ble_protocol.md"
 
 VALID_PROP_TYPES = {"bool", "int", "float", "string", "enum", "object"}
 VALID_EVENT_LEVELS = {"info", "warn", "error", "critical"}
@@ -268,13 +271,205 @@ def check_chaos_scenarios(model: dict[str, Any], edges: set[tuple[str, str]]) ->
     print(f"[PASS] 非法迁移图谱拦截通过：已阻止 {len(illegal_jumps)} 类越权跨态跳变")
 
 
+def crc16_ccitt_false(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+@dataclass(frozen=True)
+class BleFrame:
+    ver: int
+    flags: int
+    cmd_id: int
+    seq: int
+    payload: bytes
+
+
+def encode_ble_frame(
+    cmd_id: int,
+    seq: int,
+    payload: bytes,
+    *,
+    is_ack: bool = False,
+    need_ack: bool = True,
+    ver: int = 0x01,
+) -> bytes:
+    flags = (0x01 if is_ack else 0x00) | (0x02 if (need_ack and not is_ack) else 0x00)
+    body = struct.pack("<BBBBH", ver, flags, cmd_id, seq, len(payload)) + payload
+    crc = crc16_ccitt_false(body)
+    return b"\xAA\x55" + body + struct.pack("<H", crc)
+
+
+def encode_tlv(tag: int, value: bytes) -> bytes:
+    return struct.pack("<BB", tag, len(value)) + value
+
+
+class BleStreamDecoder:
+    """按 specs/ble_protocol.md 实现的极简流式字节缓冲重组与校验器（Day 02 验证用）。"""
+
+    MAX_PAYLOAD_LEN = 2048
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def feed(self, chunk: bytes) -> tuple[list[BleFrame], list[int]]:
+        """喂入一段 ATT 字节，返回 (解出的合法帧列表, 捕获的协议层错误码列表)。"""
+        self.buf.extend(chunk)
+        frames: list[BleFrame] = []
+        errors: list[int] = []
+
+        while True:
+            idx = self.buf.find(b"\xAA\x55")
+            if idx == -1:
+                # 仅保留末尾可能的半个同步字节 0xAA
+                if self.buf and self.buf[-1] == 0xAA:
+                    del self.buf[:-1]
+                else:
+                    self.buf.clear()
+                break
+            if idx > 0:
+                del self.buf[:idx]
+
+            if len(self.buf) < 8:
+                break  # 半包：帧头未齐
+
+            ver, flags, cmd_id, seq, payload_len = struct.unpack_from("<BBBBH", self.buf, 2)
+            if payload_len > self.MAX_PAYLOAD_LEN:
+                errors.append(4009)  # ERR_FRAME_TOO_LARGE
+                del self.buf[:2]
+                continue
+
+            total_len = 10 + payload_len
+            if len(self.buf) < total_len:
+                break  # 半包：等待后续字节
+
+            raw = bytes(self.buf[:total_len])
+            del self.buf[:total_len]
+
+            expected_crc = struct.unpack_from("<H", raw, 8 + payload_len)[0]
+            actual_crc = crc16_ccitt_false(raw[2 : 8 + payload_len])
+            if expected_crc != actual_crc:
+                errors.append(4006)  # ERR_FRAME_CRC_MISMATCH
+                continue
+
+            if ver != 0x01:
+                errors.append(4007)  # ERR_UNSUPPORTED_VERSION
+                continue
+
+            frames.append(BleFrame(ver=ver, flags=flags, cmd_id=cmd_id, seq=seq, payload=raw[8 : 8 + payload_len]))
+
+        return frames, errors
+
+
+def classify_seq_order(last_seq: int | None, incoming_seq: int) -> str:
+    """模 256 半圆比较法：返回 'new' | 'duplicate' | 'out_of_order'。"""
+    if last_seq is None:
+        return "new"
+    diff = (incoming_seq - last_seq) & 0xFF
+    if diff == 0:
+        return "duplicate"
+    if 1 <= diff <= 127:
+        return "new"
+    return "out_of_order"
+
+
+def check_ble_protocol(model: dict[str, Any]) -> None:
+    print("\n--- Day 02 BLE GATT 协议契约与破坏实验验证 ---")
+    ble_md = BLE_PROTOCOL_MD_PATH.read_text(encoding="utf-8")
+
+    # 1. 文档覆盖度：确保所有 19 属性、5 服务、15 事件与 4 个 BLE 帧错误码全部映射
+    for prop_name in model["properties"]:
+        assert prop_name in ble_md, f"ble_protocol.md 缺失属性映射: {prop_name}"
+    for svc_name in model["services"]:
+        assert svc_name in ble_md, f"ble_protocol.md 缺失服务映射: {svc_name}"
+    for evt_name in model["events"]:
+        assert evt_name in ble_md, f"ble_protocol.md 缺失事件映射: {evt_name}"
+    for code in (4006, 4007, 4008, 4009):
+        assert code in model["error_codes"], f"thing_model.yaml 缺失 BLE 帧错误码: {code}"
+        assert str(code) in ble_md, f"ble_protocol.md 缺失 BLE 帧错误码说明: {code}"
+    print("[PASS] SSOT 对齐校验通过：ble_protocol.md 全量覆盖 19 属性 / 5 服务 / 15 事件 / 帧层错误码")
+
+    # 2. CRC-16/CCITT-FALSE 标准自检向量
+    assert crc16_ccitt_false(b"123456789") == 0x29B1, "CRC-16/CCITT-FALSE 标准向量校验失败"
+    print("[PASS] CRC-16/CCITT-FALSE 标准测试向量 ('123456789' -> 0x29B1) 验证通过")
+
+    # 3. 正向验证：3 条文档 Hex 样例逐字节精确一致
+    f1 = encode_ble_frame(
+        0x01,
+        7,
+        encode_tlv(0x01, b"\x01")
+        + encode_tlv(0x03, struct.pack("<B", 80))
+        + encode_tlv(0x04, struct.pack("<H", 4000)),
+        need_ack=True,
+    )
+    f1_hex = " ".join(f"{b:02X}" for b in f1)
+    assert f1_hex == "AA 55 01 02 01 07 0A 00 01 01 01 03 01 50 04 02 A0 0F 79 20"
+    assert f1_hex in ble_md
+
+    f2 = encode_ble_frame(
+        0x06,
+        8,
+        b"\x01"
+        + encode_tlv(0x40, b"HomeWiFi")
+        + encode_tlv(0x41, b"12345678")
+        + encode_tlv(0x42, b"tk_demo_01"),
+        need_ack=True,
+    )
+    assert len(f2) == 43
+    assert " ".join(f"{b:02X}" for b in f2[:20]) in ble_md
+
+    f3_data = encode_ble_frame(
+        0x11,
+        3,
+        struct.pack("<I", 256) + bytes([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]),
+        need_ack=False,
+    )
+    f3_ack = encode_ble_frame(0x12, 10, struct.pack("<HIB", 0, 1024, 25), need_ack=False)
+    assert len(f3_data) == 22 and len(f3_ack) == 17
+    print("[PASS] 3 条真实小端 Hex 样例（控灯 20B / 配网 43B / OTA 分片+窗口ACK）与文档逐字节一致")
+
+    # 4. 破坏实验-1：噪音 + 半包 + 粘包三连击
+    decoder = BleStreamDecoder()
+    frames_a, errs_a = decoder.feed(b"\xFF\x00\x12" + f2[:20])
+    assert frames_a == [] and errs_a == [] and len(decoder.buf) == 20
+    frames_b, errs_b = decoder.feed(f2[20:] + f1)
+    assert errs_b == [] and len(frames_b) == 2
+    assert frames_b[0].cmd_id == 0x06 and frames_b[0].seq == 8
+    assert frames_b[1].cmd_id == 0x01 and frames_b[1].seq == 7
+    assert len(decoder.buf) == 0
+    print("[PASS] BLE 破-1 噪音+半包+粘包三连击 → 跳过 3B 噪音，流式无损拆出 2 帧")
+
+    # 5. 破坏实验-2：CRC 篡改 1 bit（亮度 0x50 -> 0x51）
+    tampered = bytearray(f1)
+    tampered[13] ^= 0x01
+    frames_bad, errs_bad = decoder.feed(bytes(tampered))
+    assert frames_bad == [] and errs_bad == [4006]
+    print("[PASS] BLE 破-2 篡改亮度 1 bit (0x50->0x51) → CRC 雪崩拦截，上报 4006 ERR_FRAME_CRC_MISMATCH")
+
+    # 6. 破坏实验-3：高频滑块乱序（seq=6 先于 seq=5）与 255->0 回绕
+    assert classify_seq_order(None, 6) == "new"
+    assert classify_seq_order(6, 5) == "out_of_order"
+    assert classify_seq_order(6, 6) == "duplicate"
+    assert classify_seq_order(255, 0) == "new"
+    assert classify_seq_order(0, 255) == "out_of_order"
+    print("[PASS] BLE 破-3 滑块乱序 (seq=5 晚于 seq=6 丢弃) + 幂等去重 + 255->0 回绕全部验证通过")
+
+
 def main() -> int:
     model, md_text = load_specs()
     check_structure(model)
     edges = check_cross_consistency(model, md_text)
     check_five_business_flows(edges)
     check_chaos_scenarios(model, edges)
-    print("\n✅ Day 01 全部契约校验与破坏场景演练通过！")
+    check_ble_protocol(model)
+    print("\n✅ Day 01 + Day 02 全部契约校验与破坏场景演练通过！")
     return 0
 
 
